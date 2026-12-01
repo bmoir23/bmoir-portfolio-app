@@ -1,16 +1,18 @@
 import { neon } from "@neondatabase/serverless";
 import { getEnv } from "@/lib/runtime-env";
+import { emitWebhook, isAnyContactWebhookConfigured } from "@/lib/webhooks";
 
 /**
  * Contact submission handling.
  *
  * Flow (all steps are optional and controlled by env vars):
- *   1. Insert the message directly into a Neon Postgres database
+ *   1. Insert the message directly into Neon Postgres
  *      (`NEON_DATABASE_URL` or `DATABASE_URL`).
- *   2. Forward the payload to an n8n webhook (`N8N_CONTACT_WEBHOOK_URL`)
- *      so n8n can sync to Notion and route an email via a Worker.
+ *   2. Emit a signed `contact.submitted` webhook to n8n
+ *      (`N8N_CONTACT_WEBHOOK_URL`) including the Neon `recordId` so n8n can
+ *      sync to Notion and alert you via Email/Slack/Discord/SMS.
  *
- * See CONTACT.md for the table schema and wiring instructions.
+ * See CONTACT.md and CHATBOT.md for the table schema and webhook blueprints.
  */
 
 export type ContactPayload = {
@@ -25,6 +27,7 @@ export type ContactResult = {
   ok: boolean;
   stored: boolean;
   forwarded: boolean;
+  recordId?: number;
   error?: string;
 };
 
@@ -105,7 +108,9 @@ export function validateContact(input: unknown):
     typeof body.subject === "string" ? body.subject.trim() : undefined;
   const message = typeof body.message === "string" ? body.message.trim() : "";
   const turnstileToken =
-    typeof body.turnstileToken === "string" ? body.turnstileToken.trim() : undefined;
+    typeof body.turnstileToken === "string"
+      ? body.turnstileToken.trim()
+      : undefined;
 
   if (name.length < 1 || name.length > 200) {
     return { ok: false, error: "Please enter your name." };
@@ -132,13 +137,13 @@ async function storeInNeon(
   locals: Locals,
   data: ContactPayload,
   meta: { ip?: string; userAgent?: string },
-): Promise<boolean> {
+): Promise<{ stored: boolean; recordId?: number }> {
   const connectionString =
     getEnv(locals, "NEON_DATABASE_URL") ?? getEnv(locals, "DATABASE_URL");
-  if (!connectionString) return false;
+  if (!connectionString) return { stored: false };
 
   const sql = neon(connectionString);
-  await sql`
+  const rows = (await sql`
     INSERT INTO contact_messages (name, email, subject, message, source, ip, user_agent)
     VALUES (
       ${data.name},
@@ -149,32 +154,10 @@ async function storeInNeon(
       ${meta.ip ?? null},
       ${meta.userAgent ?? null}
     )
-  `;
-  return true;
-}
+    RETURNING id
+  `) as Array<{ id: number }>;
 
-async function forwardToN8n(
-  locals: Locals,
-  data: ContactPayload,
-  meta: { ip?: string; userAgent?: string },
-): Promise<boolean> {
-  const webhookUrl = getEnv(locals, "N8N_CONTACT_WEBHOOK_URL");
-  if (!webhookUrl) return false;
-
-  const res = await fetch(webhookUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...data,
-      source: "portfolio",
-      submittedAt: new Date().toISOString(),
-      ...meta,
-    }),
-  });
-  if (!res.ok) {
-    throw new Error(`n8n webhook responded ${res.status}`);
-  }
-  return true;
+  return { stored: true, recordId: rows[0]?.id };
 }
 
 export async function handleContact(
@@ -183,24 +166,40 @@ export async function handleContact(
   meta: { ip?: string; userAgent?: string },
 ): Promise<ContactResult> {
   let stored = false;
+  let recordId: number | undefined;
   let forwarded = false;
   const errors: string[] = [];
 
   try {
-    stored = await storeInNeon(locals, data, meta);
+    const res = await storeInNeon(locals, data, meta);
+    stored = res.stored;
+    recordId = res.recordId;
   } catch (e) {
     errors.push(`Neon: ${e instanceof Error ? e.message : "insert failed"}`);
   }
 
-  try {
-    forwarded = await forwardToN8n(locals, data, meta);
-  } catch (e) {
-    errors.push(`n8n: ${e instanceof Error ? e.message : "forward failed"}`);
+  const webhook = await emitWebhook(
+    locals as Record<string, unknown>,
+    "contact.submitted",
+    "portfolio",
+    {
+      recordId: recordId ?? null,
+      name: data.name,
+      email: data.email,
+      subject: data.subject ?? null,
+      message: data.message,
+      ip: meta.ip ?? null,
+      userAgent: meta.userAgent ?? null,
+    },
+  );
+  forwarded = webhook.sent;
+  if (!webhook.sent && webhook.error) {
+    errors.push(`n8n: ${webhook.error}`);
   }
 
   // Success if at least one sink accepted the message.
   if (stored || forwarded) {
-    return { ok: true, stored, forwarded };
+    return { ok: true, stored, forwarded, recordId };
   }
 
   // Nothing configured at all.
@@ -221,6 +220,6 @@ export function isContactConfigured(locals: Locals): boolean {
   return Boolean(
     getEnv(locals, "NEON_DATABASE_URL") ??
       getEnv(locals, "DATABASE_URL") ??
-      getEnv(locals, "N8N_CONTACT_WEBHOOK_URL"),
+      isAnyContactWebhookConfigured(locals as Record<string, unknown>),
   );
 }
