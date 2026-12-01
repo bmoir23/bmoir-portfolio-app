@@ -2,7 +2,7 @@ import type { APIRoute } from "astro";
 import { env as cloudflareEnv } from "cloudflare:workers";
 import type { PortfolioEnv } from "@/lib/ai/env";
 import { getEnv } from "@/lib/runtime-env";
-import { ingestAllKnowledge } from "@/lib/rag/ingest";
+import { ingestAllKnowledge, ReindexInProgressError } from "@/lib/rag/ingest";
 
 export const prerender = false;
 
@@ -61,6 +61,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
     );
     return json({ ok: true, ...summary }, 200);
   } catch (err) {
+    if (err instanceof ReindexInProgressError) {
+      return json({ ok: false, error: err.message }, 409);
+    }
     return json(
       {
         ok: false,

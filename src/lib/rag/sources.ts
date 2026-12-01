@@ -1,11 +1,6 @@
 import { DATA } from "@/data/resume";
 import { CONFIG } from "@/data/config";
-import {
-  getPosts,
-  getPostBySlug,
-  getProjects,
-  getProjectBySlug,
-} from "@/lib/sanity";
+import { getSanityClient } from "@/lib/sanity";
 import type { RagDocument } from "@/lib/rag/chunker";
 
 // Eagerly bundle any markdown files dropped in `content/rag/*.md` so the
@@ -138,33 +133,89 @@ export function collectStaticDocuments(): RagDocument[] {
   return docs;
 }
 
+const ALL_PROJECTS_QUERY = `
+  *[_type == "project" && defined(slug.current) && !(_id in path("drafts.**"))]
+  | order(order asc, publishedAt desc) {
+    "slug": slug.current,
+    title,
+    excerpt,
+    dates,
+    active,
+    "technologies": technologies[],
+    "skills": skills[],
+    githubUrl,
+    websiteUrl,
+    overview,
+    architectureMarkdown
+  }
+`;
+
+const ALL_POSTS_QUERY = `
+  *[_type == "post" && defined(slug.current) && !(_id in path("drafts.**"))]
+  | order(publishedAt desc) {
+    "slug": slug.current,
+    title,
+    excerpt,
+    publishedAt,
+    "tags": tags[],
+    bodyMarkdown
+  }
+`;
+
+type SanityProject = {
+  slug: string;
+  title?: string;
+  excerpt?: string;
+  dates?: string;
+  active?: boolean;
+  technologies?: string[] | null;
+  skills?: string[] | null;
+  githubUrl?: string | null;
+  websiteUrl?: string | null;
+  overview?: string;
+  architectureMarkdown?: string;
+};
+
+type SanityPost = {
+  slug: string;
+  title?: string;
+  excerpt?: string;
+  publishedAt?: string;
+  tags?: string[] | null;
+  bodyMarkdown?: string;
+};
+
 /**
- * Fetch published Sanity projects and blog posts for RAG indexing.
+ * Fetch every published Sanity project and blog post (no row cap) for RAG
+ * indexing. Errors propagate on purpose: a partial snapshot must never be
+ * treated as complete, or stale-chunk cleanup would delete indexed content.
+ * Throws when Sanity is not configured.
  */
 export async function collectSanityDocuments(
   locals: unknown,
 ): Promise<RagDocument[]> {
-  const docs: RagDocument[] = [];
+  const client = getSanityClient(locals);
+  if (!client) {
+    throw new Error("Sanity is not configured (SANITY_PROJECT_ID missing).");
+  }
 
   const [projects, posts] = await Promise.all([
-    getProjects(locals, 50).catch(() => []),
-    getPosts(locals, 50).catch(() => []),
+    client.fetch<SanityProject[]>(ALL_PROJECTS_QUERY, {}),
+    client.fetch<SanityPost[]>(ALL_POSTS_QUERY, {}),
   ]);
 
-  const fullProjects = await Promise.all(
-    projects.map((p) => getProjectBySlug(locals, p.slug).catch(() => null)),
-  );
+  const docs: RagDocument[] = [];
 
-  for (const project of fullProjects) {
-    if (!project) continue;
+  for (const project of projects ?? []) {
+    const technologies = (project.technologies ?? []).filter(Boolean);
+    const skills = (project.skills ?? []).filter(Boolean);
+    const title = project.title ?? "Untitled";
     const text = [
-      `Project: ${project.title}`,
+      `Project: ${title}`,
       project.dates ? `Dates: ${project.dates}` : "",
       `Status: ${project.active ? "Active" : "Completed"}`,
-      project.technologies.length
-        ? `Technologies: ${project.technologies.join(", ")}`
-        : "",
-      project.skills.length ? `Skills: ${project.skills.join(", ")}` : "",
+      technologies.length ? `Technologies: ${technologies.join(", ")}` : "",
+      skills.length ? `Skills: ${skills.join(", ")}` : "",
       project.githubUrl ? `GitHub: ${project.githubUrl}` : "",
       project.websiteUrl ? `Live URL: ${project.websiteUrl}` : "",
       project.excerpt ? `Summary: ${project.excerpt}` : "",
@@ -179,30 +230,27 @@ export async function collectSanityDocuments(
     docs.push({
       sourceType: "project",
       sourceId: project.slug,
-      title: `Project: ${project.title}`,
+      title: `Project: ${title}`,
       url: `/projects/${project.slug}`,
       text,
       metadata: {
         slug: project.slug,
-        technologies: project.technologies,
+        technologies,
         githubUrl: project.githubUrl ?? null,
         websiteUrl: project.websiteUrl ?? null,
       },
     });
   }
 
-  const fullPosts = await Promise.all(
-    posts.map((p) => getPostBySlug(locals, p.slug).catch(() => null)),
-  );
-
-  for (const post of fullPosts) {
-    if (!post) continue;
+  for (const post of posts ?? []) {
+    const tags = (post.tags ?? []).filter(Boolean);
+    const title = post.title ?? "Untitled";
     const text = [
-      `Blog Post: ${post.title}`,
+      `Blog Post: ${title}`,
       post.publishedAt ? `Published: ${post.publishedAt}` : "",
-      post.tags.length ? `Tags: ${post.tags.join(", ")}` : "",
+      tags.length ? `Tags: ${tags.join(", ")}` : "",
       post.excerpt ? `Excerpt: ${post.excerpt}` : "",
-      post.bodyMarkdown ? post.bodyMarkdown : "",
+      post.bodyMarkdown ?? "",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -210,14 +258,10 @@ export async function collectSanityDocuments(
     docs.push({
       sourceType: "blog",
       sourceId: post.slug,
-      title: `Blog: ${post.title}`,
+      title: `Blog: ${title}`,
       url: `/blog/${post.slug}`,
       text,
-      metadata: {
-        slug: post.slug,
-        tags: post.tags,
-        publishedAt: post.publishedAt,
-      },
+      metadata: { slug: post.slug, tags, publishedAt: post.publishedAt ?? null },
     });
   }
 

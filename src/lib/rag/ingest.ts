@@ -1,14 +1,26 @@
-import { neon } from "@neondatabase/serverless";
+import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
 import type { PortfolioEnv } from "@/lib/ai/env";
 import { getNeonUrl } from "@/lib/ai/env";
-import { chunkDocument, type RagChunk } from "@/lib/rag/chunker";
+import { chunkDocument, type RagChunk, type RagDocument } from "@/lib/rag/chunker";
 import { embedTexts, toPgVectorLiteral } from "@/lib/rag/embeddings";
 import {
   collectSanityDocuments,
   collectStaticDocuments,
 } from "@/lib/rag/sources";
 
+export class ReindexInProgressError extends Error {
+  constructor() {
+    super("A reindex is already running. Try again in a few minutes.");
+    this.name = "ReindexInProgressError";
+  }
+}
+
+const SANITY_SOURCE_TYPES = new Set(["project", "blog"]);
+
 export type IngestSummary = {
+  /** False when Sanity could not be read; Sanity-backed chunks were left untouched. */
+  sanityComplete: boolean;
+  sanityError?: string;
   totalDocuments: number;
   totalChunks: number;
   embedded: number;
@@ -38,10 +50,44 @@ export async function ingestAllKnowledge(
 
   const sql = neon(neonUrl);
 
-  const [staticDocs, sanityDocs] = await Promise.all([
-    Promise.resolve(collectStaticDocuments()),
-    collectSanityDocuments(env),
-  ]);
+  // Serialize reindex runs with an expiring lock row (HTTP-mode Neon has no
+  // session-level advisory locks) so an older snapshot cannot overwrite a newer one.
+  const acquired = (await sql`
+    INSERT INTO rag_reindex_lock (id, locked_until)
+    VALUES (1, now() + interval '5 minutes')
+    ON CONFLICT (id) DO UPDATE SET locked_until = EXCLUDED.locked_until
+    WHERE rag_reindex_lock.locked_until < now()
+    RETURNING id
+  `) as Array<{ id: number }>;
+  if (acquired.length === 0) {
+    throw new ReindexInProgressError();
+  }
+
+  try {
+    return await runIngest(env, sql, options);
+  } finally {
+    await sql`UPDATE rag_reindex_lock SET locked_until = now() WHERE id = 1`.catch(
+      () => undefined,
+    );
+  }
+}
+
+async function runIngest(
+  env: PortfolioEnv,
+  sql: NeonQueryFunction<false, false>,
+  options?: { force?: boolean },
+): Promise<IngestSummary> {
+  const staticDocs = collectStaticDocuments();
+  let sanityDocs: RagDocument[] = [];
+  let sanityComplete = true;
+  let sanityError: string | undefined;
+  try {
+    sanityDocs = await collectSanityDocuments(env);
+  } catch (err) {
+    sanityComplete = false;
+    sanityError = err instanceof Error ? err.message : "Sanity fetch failed";
+    console.error("RAG reindex: Sanity snapshot incomplete, keeping existing chunks:", err);
+  }
   const allDocs = [...staticDocs, ...sanityDocs];
 
   const allChunks: RagChunk[] = [];
@@ -140,6 +186,7 @@ export async function ingestAllKnowledge(
   let deletedStale = 0;
   for (const row of existingRows) {
     const key = `${row.source_type}::${row.source_id}::${row.chunk_index}`;
+    if (!sanityComplete && SANITY_SOURCE_TYPES.has(row.source_type)) continue;
     if (!activeKeys.has(key)) {
       await sql`
         DELETE FROM knowledge_chunks
@@ -152,6 +199,8 @@ export async function ingestAllKnowledge(
   }
 
   return {
+    sanityComplete,
+    ...(sanityError ? { sanityError } : {}),
     totalDocuments: allDocs.length,
     totalChunks: allChunks.length,
     embedded: toEmbed.length,

@@ -1,6 +1,6 @@
 import { createAI, type CloudflareLanguageModelId } from "agents/models/ai-sdk";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import type { LanguageModel } from "ai";
+import { wrapLanguageModel, type LanguageModel } from "ai";
 import type { PortfolioEnv } from "@/lib/ai/env";
 
 export const DEFAULT_WORKERS_AI_MODEL =
@@ -12,9 +12,38 @@ export const DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 export type ResolvedModelConfig = {
   provider: "workers-ai" | "openrouter";
   modelId: string;
-  primary: LanguageModel;
-  fallback: LanguageModel;
+  /** Primary model already wrapped to fall back to Workers AI on request errors. */
+  model: LanguageModel;
 };
+
+type FallbackModel = {
+  doStream: (options: never) => PromiseLike<never>;
+};
+
+/**
+ * Wrap `primary` so a failed request (rate limit, 5xx, network) retries once on
+ * `fallback`. `doStream` performs the HTTP request before returning, so provider
+ * errors such as an OpenRouter 429 surface here rather than in the caller.
+ */
+function withFallback(
+  primary: Exclude<LanguageModel, string>,
+  fallback: Exclude<LanguageModel, string>,
+): LanguageModel {
+  return wrapLanguageModel({
+    model: primary,
+    middleware: {
+      specificationVersion: "v4",
+      wrapStream: async ({ doStream, params }) => {
+        try {
+          return await doStream();
+        } catch (err) {
+          console.error("Primary chat model failed; using Workers AI fallback:", err);
+          return (fallback as unknown as FallbackModel).doStream(params as never);
+        }
+      },
+    },
+  });
+}
 
 /**
  * Resolve the active chat language model.
@@ -69,26 +98,16 @@ export function resolveChatModel(env: PortfolioEnv): ResolvedModelConfig {
 
     const openRouterModel = openrouter.chatModel(openRouterModelId);
 
-    // If AI Gateway is configured on the binding, wrap with gateway fallback to Workers AI.
-    const primary = gatewayId
-      ? cfAi(openRouterModel, {
-          vendorKey: "request",
-          fallback: [workersAiId],
-        })
-      : openRouterModel;
-
     return {
       provider: "openrouter",
       modelId: openRouterModelId,
-      primary,
-      fallback: workersAiPrimary,
+      model: withFallback(openRouterModel, workersAiPrimary as Exclude<LanguageModel, string>),
     };
   }
 
   return {
     provider: "workers-ai",
     modelId: workersAiId,
-    primary: workersAiPrimary,
-    fallback: cfAi(FALLBACK_WORKERS_AI_MODEL),
+    model: workersAiPrimary,
   };
 }

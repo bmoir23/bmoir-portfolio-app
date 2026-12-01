@@ -576,19 +576,22 @@ export default function ChatbotPanel({
   const [chatToken, setChatToken] = useState<string | null>(() =>
     readCachedToken(loadOrCreateSessionId()),
   );
-  const [verified, setVerified] = useState<boolean>(
-    () => !ENV_TURNSTILE_SITE_KEY || Boolean(readCachedToken(loadOrCreateSessionId())),
+  const [verified, setVerified] = useState<boolean>(() =>
+    Boolean(readCachedToken(loadOrCreateSessionId())),
   );
+  const [probing, setProbing] = useState(!verified);
+  const [configError, setConfigError] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const turnstileRef = useRef<TurnstileRef | null>(null);
 
-  // Probe dev mode once when opening if Turnstile site key is present in build
-  // (e.g. `PUBLIC_TURNSTILE_SITE_KEY` is in wrangler.jsonc) but server has no
-  // `TURNSTILE_SECRET_KEY` configured locally.
+  // Ask the server whether Turnstile is required. The server is the source of
+  // truth: if it requires a token but this build has no site key, surface a
+  // configuration error instead of marking the session verified.
   useEffect(() => {
-    if (!open || verified || !ENV_TURNSTILE_SITE_KEY) return;
+    if (!open || verified) return;
     let cancelled = false;
+    setProbing(true);
     void fetch("/api/chat/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -596,12 +599,20 @@ export default function ChatbotPanel({
     })
       .then((res) => res.json() as Promise<{ ok?: boolean; turnstileRequired?: boolean }>)
       .then((data) => {
-        if (!cancelled && data.ok && data.turnstileRequired === false) {
+        if (cancelled) return;
+        if (data.ok && data.turnstileRequired === false) {
           setVerified(true);
+        } else if (data.turnstileRequired && !ENV_TURNSTILE_SITE_KEY) {
+          setConfigError(
+            "Chat verification is misconfigured: the server requires Turnstile but PUBLIC_TURNSTILE_SITE_KEY is missing from this build.",
+          );
         }
       })
       .catch(() => {
-        /* wait for Turnstile widget callback */
+        /* fall through to the Turnstile widget */
+      })
+      .finally(() => {
+        if (!cancelled) setProbing(false);
       });
     return () => {
       cancelled = true;
@@ -658,7 +669,8 @@ export default function ChatbotPanel({
     }
     setSessionId(fresh);
     setChatToken(null);
-    setVerified(!ENV_TURNSTILE_SITE_KEY);
+    setVerified(false);
+    setConfigError(null);
   };
 
   return (
@@ -720,7 +732,17 @@ export default function ChatbotPanel({
               Verify once to start chatting with Brian&apos;s AI assistant.
             </p>
           </div>
-          {ENV_TURNSTILE_SITE_KEY ? (
+          {configError ? (
+            <p role="alert" className="text-xs text-destructive">
+              {configError}
+            </p>
+          ) : probing && !ENV_TURNSTILE_SITE_KEY ? (
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" />
+              <span>Checking chat availability...</span>
+            </div>
+          ) : null}
+          {ENV_TURNSTILE_SITE_KEY && !configError ? (
             <Turnstile
               ref={turnstileRef}
               siteKey={ENV_TURNSTILE_SITE_KEY}

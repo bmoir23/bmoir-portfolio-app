@@ -117,35 +117,40 @@ export async function emitWebhook<T extends Record<string, unknown>>(
     headers["X-Webhook-Signature"] = await signPayload(secret, body);
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(
-    () => controller.abort(),
-    options?.timeoutMs ?? 8000,
-  );
-
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body,
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      return {
+  // Retry once on network errors, 429 and 5xx. The same `eventId` is sent on
+  // every attempt so n8n can deduplicate deliveries.
+  let last: WebhookDeliveryResult = { sent: false };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
+    const controller = new AbortController();
+    const timeoutId = setTimeout(
+      () => controller.abort(),
+      options?.timeoutMs ?? 8000,
+    );
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        signal: controller.signal,
+      });
+      if (res.ok) return { sent: true, status: res.status };
+      last = {
         sent: false,
         status: res.status,
         error: `Webhook responded ${res.status}`,
       };
+      if (res.status < 500 && res.status !== 429) return last;
+    } catch (err) {
+      last = {
+        sent: false,
+        error: err instanceof Error ? err.message : "Webhook delivery failed",
+      };
+    } finally {
+      clearTimeout(timeoutId);
     }
-    return { sent: true, status: res.status };
-  } catch (err) {
-    return {
-      sent: false,
-      error: err instanceof Error ? err.message : "Webhook delivery failed",
-    };
-  } finally {
-    clearTimeout(timeoutId);
   }
+  return last;
 }
 
 export function isAnyContactWebhookConfigured(env: EnvLike): boolean {

@@ -65,3 +65,9 @@ CREATE INDEX IF NOT EXISTS chat_questions_created_at_idx
 
 CREATE INDEX IF NOT EXISTS chat_questions_low_confidence_idx
   ON chat_questions (had_low_confidence, created_at DESC);
+
+-- Single-row expiring lock that serializes /api/rag/reindex runs.
+CREATE TABLE IF NOT EXISTS rag_reindex_lock (
+  id           INT         PRIMARY KEY,
+  locked_until TIMESTAMPTZ NOT NULL DEFAULT now()
+);

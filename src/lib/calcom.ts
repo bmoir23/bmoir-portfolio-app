@@ -2,6 +2,8 @@ import { CONFIG } from "@/data/config";
 import type { PortfolioEnv } from "@/lib/ai/env";
 
 const CALCOM_API_BASE = "https://api.cal.com/v2";
+const CALCOM_TIMEOUT_MS = 8000;
+const DEFAULT_RANGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type AvailableSlotsResult = {
   configured: boolean;
@@ -47,6 +49,10 @@ function getCalConfig(env: PortfolioEnv): {
   return { apiKey, eventTypeId };
 }
 
+export function isCalConfigured(env: PortfolioEnv): boolean {
+  return getCalConfig(env) !== null;
+}
+
 /**
  * Fetch available Cal.com booking slots via Cal.com API v2.
  * Falls back cleanly to the public booking URL when API credentials aren't set.
@@ -74,15 +80,21 @@ export async function getAvailableSlots(
   }
 
   const now = new Date();
-  const startTime =
+  const requestedStart =
     params.startDate && !Number.isNaN(Date.parse(params.startDate))
-      ? new Date(params.startDate).toISOString()
-      : now.toISOString();
-  const endDefault = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-  const endTime =
+      ? new Date(params.startDate)
+      : now;
+  const startDate = requestedStart.getTime() < now.getTime() ? now : requestedStart;
+  const requestedEnd =
     params.endDate && !Number.isNaN(Date.parse(params.endDate))
-      ? new Date(params.endDate).toISOString()
-      : endDefault.toISOString();
+      ? new Date(params.endDate)
+      : null;
+  const endDate =
+    requestedEnd && requestedEnd.getTime() > startDate.getTime()
+      ? requestedEnd
+      : new Date(startDate.getTime() + DEFAULT_RANGE_MS);
+  const startTime = startDate.toISOString();
+  const endTime = endDate.toISOString();
 
   const url = new URL(`${CALCOM_API_BASE}/slots/available`);
   url.searchParams.set("eventTypeId", String(cfg.eventTypeId));
@@ -97,6 +109,7 @@ export async function getAvailableSlots(
         Authorization: `Bearer ${cfg.apiKey}`,
         "cal-api-version": "2024-09-04",
       },
+      signal: AbortSignal.timeout(CALCOM_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -184,6 +197,7 @@ export async function bookMeeting(
         },
         ...(input.notes ? { bookingFieldsResponses: { notes: input.notes } } : {}),
       }),
+      signal: AbortSignal.timeout(CALCOM_TIMEOUT_MS),
     });
 
     const data = (await res.json().catch(() => ({}))) as {

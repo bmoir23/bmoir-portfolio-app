@@ -24,10 +24,11 @@ function json(body: unknown, status = 200): Response {
 export const POST: APIRoute = async ({ request, locals, clientAddress }) => {
   let body: { sessionId?: string; turnstileToken?: string };
   try {
-    body = (await request.json()) as {
-      sessionId?: string;
-      turnstileToken?: string;
-    };
+    const parsed: unknown = await request.json();
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return json({ ok: false, error: "Invalid JSON body." }, 400);
+    }
+    body = parsed as { sessionId?: string; turnstileToken?: string };
   } catch {
     return json({ ok: false, error: "Invalid JSON body." }, 400);
   }
@@ -41,6 +42,13 @@ export const POST: APIRoute = async ({ request, locals, clientAddress }) => {
   const turnstileRequired = Boolean(getEnv(locals, "TURNSTILE_SECRET_KEY"));
   if (!turnstileRequired) {
     return json({ ok: true, turnstileRequired: false, token: null }, 200);
+  }
+
+  if (!body.turnstileToken) {
+    return json(
+      { ok: false, turnstileRequired: true, error: "Security check required." },
+      401,
+    );
   }
 
   let ip: string | undefined;

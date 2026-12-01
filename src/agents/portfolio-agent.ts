@@ -11,12 +11,31 @@ import { z } from "zod";
 import { DATA } from "@/data/resume";
 import type { PortfolioEnv } from "@/lib/ai/env";
 import { resolveChatModel } from "@/lib/ai/model";
-import { bookMeeting, getAvailableSlots, getPublicCalUrl } from "@/lib/calcom";
+import {
+  bookMeeting,
+  getAvailableSlots,
+  getPublicCalUrl,
+  isCalConfigured,
+} from "@/lib/calcom";
+import {
+  dedupeResult,
+  rememberOfferedSlots,
+  sha256Short,
+  takeRateLimit,
+  wasSlotOffered,
+} from "@/lib/ai/limits";
 import { logChatQuestion, storeAgentRelayMessage } from "@/lib/chat-store";
 import { searchKnowledge, type RagMatch } from "@/lib/rag/retrieve";
 import { emitWebhook } from "@/lib/webhooks";
 
 const LOW_CONFIDENCE_THRESHOLD = 0.52;
+// Keyword fallback scores are the fraction of query terms matched, not cosine similarity.
+const LOW_CONFIDENCE_THRESHOLD_FALLBACK = 0.4;
+
+const TURNS_PER_MINUTE = 10;
+const TURNS_PER_DAY = 120;
+const RELAYS_PER_HOUR = 3;
+const BOOKINGS_PER_DAY = 2;
 
 function extractTextFromUIMessage(message: UIMessage | undefined): string {
   if (!message) return "";
@@ -80,6 +99,17 @@ export class PortfolioAgent extends AIChatAgent<PortfolioEnv> {
       continuation?: boolean;
     },
   ): Promise<Response | undefined> {
+    const storage = this.ctx.storage;
+    if (!options?.continuation) {
+      const withinMinute = await takeRateLimit(storage, "turn-min", TURNS_PER_MINUTE, 60_000);
+      const withinDay = withinMinute
+        ? await takeRateLimit(storage, "turn-day", TURNS_PER_DAY, 24 * 60 * 60_000)
+        : false;
+      if (!withinMinute || !withinDay) {
+        throw new Error("You're sending messages too quickly. Please wait a moment and try again.");
+      }
+    }
+
     const latestUserMessage = [...this.messages]
       .reverse()
       .find((m) => m.role === "user");
@@ -159,7 +189,14 @@ export class PortfolioAgent extends AIChatAgent<PortfolioEnv> {
         }),
         execute: async ({ timeZone, startDate, endDate }) => {
           toolsUsed.add("getAvailableSlots");
-          return getAvailableSlots(this.env, { timeZone, startDate, endDate });
+          const result = await getAvailableSlots(this.env, { timeZone, startDate, endDate });
+          if (result.slots.length > 0) {
+            await rememberOfferedSlots(
+              storage,
+              result.slots.map((slot) => slot.start),
+            );
+          }
+          return result;
         },
       }),
 
@@ -184,26 +221,58 @@ export class PortfolioAgent extends AIChatAgent<PortfolioEnv> {
         }),
         execute: async ({ start, name, email, timeZone, notes }) => {
           toolsUsed.add("bookMeeting");
-          const result = await bookMeeting(this.env, {
-            start,
-            name,
-            email,
-            timeZone,
-            notes,
-          });
-          if (result.ok) {
-            void emitWebhook(this.env, "agent.meeting_booked", "chatbot", {
-              sessionId,
-              name,
-              email,
-              start: result.start ?? start,
-              timeZone,
-              notes: notes ?? null,
-              bookingUid: result.bookingUid ?? null,
-              meetingUrl: result.meetingUrl ?? null,
-            });
+
+          // Only book a slot this session was actually offered; the model's
+          // own claim of visitor confirmation is not trusted.
+          if (isCalConfigured(this.env) && !(await wasSlotOffered(storage, start))) {
+            return {
+              ok: false,
+              configured: true,
+              bookingUrl: getPublicCalUrl(),
+              message:
+                "That time was not offered in this chat. Call getAvailableSlots, let the visitor pick one of the returned times, then book it.",
+            };
           }
-          return result;
+
+          const key = await sha256Short(`book:${start}:${email.toLowerCase()}`);
+          return dedupeResult(
+            storage,
+            key,
+            24 * 60 * 60_000,
+            async () => {
+              if (!(await takeRateLimit(storage, "book-day", BOOKINGS_PER_DAY, 24 * 60 * 60_000))) {
+                return {
+                  ok: false,
+                  configured: true,
+                  bookingUrl: getPublicCalUrl(),
+                  message: `Booking limit reached for this chat. Please use ${getPublicCalUrl()} instead.`,
+                };
+              }
+              const result = await bookMeeting(this.env, {
+                start,
+                name,
+                email,
+                timeZone,
+                notes,
+              });
+              if (result.ok) {
+                this.ctx.waitUntil(
+                  emitWebhook(this.env, "agent.meeting_booked", "chatbot", {
+                    sessionId,
+                    name,
+                    email,
+                    start: result.start ?? start,
+                    timeZone,
+                    notes: notes ?? null,
+                    bookingUid: result.bookingUid ?? null,
+                    meetingUrl: result.meetingUrl ?? null,
+                  }),
+                );
+              }
+              return result;
+            },
+            (value) => value.ok,
+          );
         },
       }),
 
@@ -230,14 +299,34 @@ export class PortfolioAgent extends AIChatAgent<PortfolioEnv> {
         }),
         execute: async ({ name, email, subject, message, urgency }) => {
           toolsUsed.add("relayMessageToBrian");
-          return storeAgentRelayMessage(this.env, {
-            sessionId,
-            name,
-            email,
-            subject,
-            message,
-            urgency,
-          });
+          const key = await sha256Short(
+            `relay:${email.toLowerCase()}:${subject ?? ""}:${message}`,
+          );
+          return dedupeResult(
+            storage,
+            key,
+            60 * 60_000,
+            async () => {
+              if (!(await takeRateLimit(storage, "relay-hour", RELAYS_PER_HOUR, 60 * 60_000))) {
+                return {
+                  ok: false,
+                  stored: false,
+                  notified: false,
+                  error:
+                    "Message limit reached for this chat. Please use the /contact page for further messages.",
+                };
+              }
+              return storeAgentRelayMessage(this.env, {
+                sessionId,
+                name,
+                email,
+                subject,
+                message,
+                urgency,
+              });
+            },
+            (value) => value.ok,
+          );
         },
       }),
     };
@@ -264,44 +353,36 @@ export class PortfolioAgent extends AIChatAgent<PortfolioEnv> {
               similarity: m.similarity,
             }));
 
-          const hadLowConfidence =
-            !initialRag.usedFallback &&
-            (sources.length === 0 || bestSimilarity < LOW_CONFIDENCE_THRESHOLD);
+          const threshold = initialRag.usedFallback
+            ? LOW_CONFIDENCE_THRESHOLD_FALLBACK
+            : LOW_CONFIDENCE_THRESHOLD;
+          const hadLowConfidence = sources.length === 0 || bestSimilarity < threshold;
 
-          void logChatQuestion(this.env, {
-            sessionId,
-            question: userQuestion,
-            answerPreview: event.text ?? "",
-            topSimilarity: initialRag.usedFallback ? null : bestSimilarity,
-            matchedSources: sources,
-            hadLowConfidence,
-            toolCalls: Array.from(toolsUsed),
-          });
+          this.ctx.waitUntil(
+            logChatQuestion(this.env, {
+              sessionId,
+              question: userQuestion,
+              answerPreview: event.text ?? "",
+              topSimilarity: initialRag.usedFallback ? null : bestSimilarity,
+              matchedSources: sources,
+              hadLowConfidence,
+              toolCalls: Array.from(toolsUsed),
+            }),
+          );
         }
       }
     };
 
-    const runStream = (model: typeof modelCfg.primary) =>
-      streamText({
-        model,
-        system,
-        messages: modelMessages,
-        tools,
-        stopWhen: stepCountIs(5),
-        abortSignal: options?.abortSignal,
-        onFinish: wrappedOnFinish,
-      });
+    const result = streamText({
+      model: modelCfg.model,
+      system,
+      messages: modelMessages,
+      tools,
+      stopWhen: stepCountIs(5),
+      abortSignal: options?.abortSignal,
+      onFinish: wrappedOnFinish,
+    });
 
-    try {
-      const result = runStream(modelCfg.primary);
-      return result.toUIMessageStreamResponse();
-    } catch (primaryErr) {
-      console.error(
-        `Primary model (${modelCfg.provider}:${modelCfg.modelId}) failed; falling back to Workers AI:`,
-        primaryErr,
-      );
-      const fallbackResult = runStream(modelCfg.fallback);
-      return fallbackResult.toUIMessageStreamResponse();
-    }
+    return result.toUIMessageStreamResponse();
   }
 }

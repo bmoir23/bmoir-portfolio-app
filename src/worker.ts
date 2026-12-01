@@ -6,21 +6,25 @@ import { verifyChatSessionToken } from "@/lib/chat-auth";
 
 export { PortfolioAgent };
 
-// Simple in-isolate sliding-window rate limiter for `/agents/*` handshakes.
+// In-isolate sliding-window limiter for `/agents/*` handshakes. Per-turn and
+// per-tool limits live in `PortfolioAgent` (Durable Object storage).
 const RATE_WINDOW_MS = 60_000;
 const MAX_CONNECTS_PER_MINUTE = 30;
+const MAX_TRACKED_IPS = 2000;
 const ipBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function isRateLimited(ip: string): boolean {
   const now = Date.now();
   const current = ipBuckets.get(ip);
   if (!current || current.resetAt <= now) {
-    ipBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    if (ipBuckets.size > 1000) {
-      for (const [key, entry] of ipBuckets) {
-        if (entry.resetAt <= now) ipBuckets.delete(key);
-      }
+    ipBuckets.delete(ip);
+    // Map iterates in insertion order, so the first key is the oldest bucket.
+    // Evicting it keeps memory bounded without scanning the whole map.
+    if (ipBuckets.size >= MAX_TRACKED_IPS) {
+      const oldest = ipBuckets.keys().next().value;
+      if (oldest !== undefined) ipBuckets.delete(oldest);
     }
+    ipBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
     return false;
   }
   current.count += 1;
