@@ -48,10 +48,11 @@ const STARTER_PROMPTS = [
 ];
 
 function createSessionId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+  if (typeof crypto.randomUUID === "function") {
     return crypto.randomUUID().replace(/-/g, "");
   }
-  return `chat_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function loadOrCreateSessionId(): string {
