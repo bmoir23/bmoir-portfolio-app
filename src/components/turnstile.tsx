@@ -90,10 +90,11 @@ type Props = {
   onError?: () => void;
   className?: string;
   theme?: "light" | "dark" | "auto";
+  action?: string;
 };
 
 const Turnstile = forwardRef<TurnstileRef, Props>(function Turnstile(
-  { siteKey, onToken, onExpire, onError, className, theme = "auto" },
+  { siteKey, onToken, onExpire, onError, className, theme = "auto", action = "contact" },
   ref,
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -143,7 +144,7 @@ const Turnstile = forwardRef<TurnstileRef, Props>(function Turnstile(
           {
             sitekey: siteKey,
             theme,
-            action: "contact",
+            action,
             callback: (token: string) => cbRef.current.onToken(token),
             "expired-callback": () => cbRef.current.onExpire?.(),
             "error-callback": () => cbRef.current.onError?.(),

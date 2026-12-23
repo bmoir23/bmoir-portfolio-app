@@ -4,11 +4,19 @@
 	// blog + project detail pages) imports Node built-ins like "util" and "tty".
 	"compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
 	"name": "bmoirdevportfolio",
-	"main": "@astrojs/cloudflare/entrypoints/server",
+	"main": "./src/worker.ts",
 	"assets": {
 		"directory": "./dist",
 		"binding": "ASSETS"
 	},
+	"durable_objects": {
+		"bindings": [
+			{ "name": "PortfolioAgent", "class_name": "PortfolioAgent" }
+		]
+	},
+	"migrations": [
+		{ "tag": "v1", "new_sqlite_classes": ["PortfolioAgent"] }
+	],
 	// Non-sensitive runtime vars. These are safe to commit (the Sanity project ID
 	// and dataset are not secrets — they're visible in every client-side request
 	// to the Sanity CDN). Keeping them here means they survive redeploys, unlike
@@ -32,7 +40,13 @@
 		// is hardcoded in src/components/posthog.astro, so no PUBLIC_POSTHOG_HOST is
 		// needed. Server-side ingest (POSTHOG_HOST above) talks to us.i.posthog.com
 		// directly.
-		"PUBLIC_POSTHOG_API_KEY": "phc_rbfxvmPhmR4yZyEhWD9dVj76eqe3hTttT74a5jEU6ZWG"
+		"PUBLIC_POSTHOG_API_KEY": "phc_rbfxvmPhmR4yZyEhWD9dVj76eqe3hTttT74a5jEU6ZWG",
+		// AI agent defaults (non-secret). Secrets like OPENROUTER_API_KEY,
+		// CALCOM_API_KEY, WEBHOOK_SIGNING_SECRET, RAG_REINDEX_SECRET live in
+		// Cloudflare Secrets / .dev.vars.
+		"LLM_PROVIDER": "workers-ai",
+		"WORKERS_AI_MODEL": "@cf/meta/llama-4-scout-17b-16e-instruct",
+		"N8N_LOG_ALL_QUESTIONS": "true"
 	},
 	"ai": {
 		  "binding": "AI"

@@ -124,15 +124,15 @@ official inline script — no extra npm dependency required.
 
 ---
 
-## 3. Chatbot shell (placeholder)
+## 3. AI Assistant Chatbot, Vector RAG & Unified Webhooks
 
-The chatbot is a `src/components/ChatbotPanel.tsx` panel that is toggled from a
-button in the floating navbar (`src/components/navbar.tsx`). The input and send
-button are intentionally disabled while the n8n backend is being built.
+`src/components/ChatbotPanel.tsx` is wired to a stateful **Cloudflare Agents SDK** Durable Object (`PortfolioAgent` in `src/agents/portfolio-agent.ts`, exported via `src/worker.ts`) with:
 
-To connect it to n8n later:
+- Neon `pgvector` RAG over `src/data/resume.tsx`, Sanity projects/blog posts, and `content/rag/*.md`
+- Cal.com v2 scheduling tools (`getAvailableSlots`, `bookMeeting`)
+- Visitor message relay (`relayMessageToBrian`) stored in `contact_messages` (`source = 'chatbot_relay'`) + signed `agent.relay_message` webhook to n8n
+- Visitor question logging into `chat_questions` + optional `agent.question_logged` webhook
 
-1. Expose an n8n webhook (or a Worker route) that accepts `{ message }` and
-   returns the assistant reply.
-2. In `ChatbotPanel.tsx`, replace the no-op `handleSend` with a `fetch` to that
-   endpoint, move `messages` into real state, and remove the `disabled` flags.
+Contact form submissions (`src/lib/contact.ts`) also dispatch through the shared HMAC-signed webhook helper (`src/lib/webhooks.ts`) as `contact.submitted`, including the inserted Neon `recordId`.
+
+See [CHATBOT.md](./CHATBOT.md) for the Neon SQL migration, Cloudflare secrets, RAG indexing, and n8n workflow blueprints.
